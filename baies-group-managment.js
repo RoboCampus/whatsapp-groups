@@ -2,8 +2,11 @@ const makeWASocket = require("baileys").default;
 const fs = require("fs");
 const {
     useMultiFileAuthState,
-    DisconnectReason
+    DisconnectReason,
+    fetchLatestBaileysVersion
 } = require("baileys");
+
+const AUTH_DIR = "./auth/auth";
 
 const qrcode = require("qrcode-terminal");
 const QRCode = require("qrcode");
@@ -121,14 +124,19 @@ app.post("/create-job-group", async (req, res) => {
 });
 
 let currentQr = null;
+let connectionState = "starting";
+let lastError = null;
 
 app.get("/qr", async (req, res) => {
     if (!currentQr) {
         return res.status(404).send(`
             <html>
+            <head><meta http-equiv="refresh" content="5"></head>
             <body>
                 <h1>QR code not available</h1>
-                <p>WhatsApp is either already connected or has not generated a QR code yet.</p>
+                <p>Connection state: <b>${connectionState}</b></p>
+                <p>Last error: ${lastError || "none"}</p>
+                <p>This page refreshes every 5 seconds.</p>
             </body>
             </html>
         `);
@@ -142,6 +150,7 @@ app.get("/qr", async (req, res) => {
             <html>
             <head>
                 <title>WhatsApp Login</title>
+                <meta http-equiv="refresh" content="20">
                 <meta name="viewport" content="width=device-width, initial-scale=1">
                 <style>
                     body {
@@ -182,12 +191,18 @@ async function startWhatsApp() {
     const {
         state,
         saveCreds
-    } = await useMultiFileAuthState("./auth/auth");
+    } = await useMultiFileAuthState(AUTH_DIR);
 
     console.log("Registered:", state.creds.registered);
     console.log("Account:", state.creds.me?.id || null);
 
+    const { version } = await fetchLatestBaileysVersion();
+    console.log("Using WA version:", version.join("."));
+
+    connectionState = "connecting";
+
     sock = makeWASocket({
+        version,
         auth: state,
         printQRInTerminal: false
     });
@@ -213,6 +228,7 @@ async function startWhatsApp() {
             //     small: true
             // });
             currentQr = qr;
+            connectionState = "waiting for QR scan";
             // const qrImage = await QRCode.toDataURL(qr);
             // console.log(qrImage);
 
@@ -255,23 +271,36 @@ async function startWhatsApp() {
     // }
 
 
+        if (connection === "open") {
+            currentQr = null;
+            connectionState = "connected";
+            lastError = null;
+            console.log("WhatsApp connected as:", sock.user?.id);
+        }
+
+
         if (connection === "close") {
 
-            const shouldReconnect =
-                lastDisconnect?.error?.output?.statusCode
-                !== DisconnectReason.loggedOut;
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            const message = lastDisconnect?.error?.message;
+
+            currentQr = null;
+            connectionState = "disconnected";
+            lastError = `${statusCode} ${message || ""}`;
+
+            console.log("WhatsApp disconnected. Status:", statusCode, "Message:", message);
 
 
-            console.log("WhatsApp disconnected.");
+            if (statusCode === DisconnectReason.loggedOut) {
 
-
-            if (shouldReconnect) {
-
-                console.log("Reconnecting...");
-
-                startWhatsApp();
+                // Session is dead: wipe saved creds so a fresh QR is generated
+                console.log("Logged out. Clearing auth and restarting for a new QR...");
+                fs.rmSync(AUTH_DIR, { recursive: true, force: true });
 
             }
+
+            console.log("Reconnecting in 3 seconds...");
+            setTimeout(startWhatsApp, 3000);
 
         }
 
